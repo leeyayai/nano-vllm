@@ -18,6 +18,7 @@ class LLMEngine:
         config_fields = {field.name for field in fields(Config)}
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
+        self.config = config
         Sequence.block_size = config.kvcache_block_size
         self.ps = []
         self.events = []
@@ -47,12 +48,31 @@ class LLMEngine:
         self.scheduler.add(seq)
 
     def step(self):
-        seqs, is_prefill = self.scheduler.schedule()
+        if self.config.enable_tiered_cache:
+            completed_d2h, completed_h2d = self.model_runner.call("poll_transfer_events")
+            self.scheduler.on_transfer_events(completed_d2h, completed_h2d)
+
+        seqs, is_prefill, transfer_plan = self.scheduler.schedule()
         num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
-        token_ids = self.model_runner.call("run", seqs, is_prefill)
+        token_ids = self.model_runner.call("run", seqs, is_prefill, transfer_plan)
         self.scheduler.postprocess(seqs, token_ids, is_prefill)
+
+        if self.config.enable_tiered_cache:
+            d2h_pairs = self.scheduler.drain_d2h_pairs()
+            if d2h_pairs:
+                self.model_runner.call("execute_d2h", d2h_pairs)
+
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
         return outputs, num_tokens
+
+    def get_cache_stats(self) -> dict[str, float | int]:
+        stats = self.scheduler.block_manager.stats
+        if self.config.enable_tiered_cache:
+            t_stats = self.model_runner.get_transfer_stats()
+            stats.h2d_time_ms = t_stats["h2d_time_ms"]
+            stats.d2h_time_ms = t_stats["d2h_time_ms"]
+            stats.block_bytes = t_stats["block_bytes"]
+        return stats.to_dict()
 
     def is_finished(self):
         return self.scheduler.is_finished()
