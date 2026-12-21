@@ -28,7 +28,8 @@ class ModelRunner:
         dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
         torch.cuda.set_device(rank)
         default_dtype = torch.get_default_dtype()
-        torch.set_default_dtype(hf_config.dtype)
+        model_dtype = getattr(hf_config, "dtype", None) or hf_config.torch_dtype
+        torch.set_default_dtype(model_dtype)
         torch.set_default_device("cuda")
         self.model = Qwen3ForCausalLM(hf_config)
         load_model(self.model, config.model)
@@ -113,7 +114,7 @@ class ModelRunner:
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
         num_kv_heads = hf_config.num_key_value_heads // self.world_size
         head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
-        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
+        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * (getattr(hf_config, "dtype", None) or hf_config.torch_dtype).itemsize
 
         available_bytes = int(total * config.gpu_memory_utilization - used - peak + current)
         staging_bytes = config.transfer_staging_blocks * block_bytes if config.enable_tiered_cache else 0
@@ -161,6 +162,7 @@ class ModelRunner:
     def get_transfer_stats(self) -> dict[str, float | int]:
         if self.kv_transfer is None:
             return {"h2d_time_ms": 0.0, "d2h_time_ms": 0.0, "block_bytes": 0}
+        self.kv_transfer.flush_timing_stats()
         return {
             "h2d_time_ms": self.kv_transfer.total_h2d_time_ms,
             "d2h_time_ms": self.kv_transfer.total_d2h_time_ms,

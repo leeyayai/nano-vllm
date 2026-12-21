@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from random import Random
 
 import numpy as np
+import torch
 
 from nanovllm import LLM, SamplingParams
 
@@ -149,6 +150,8 @@ def run_single_config(
     enforce_eager: bool,
     temperature: float = 0.0,
 ) -> dict:
+    torch.manual_seed(0)
+    torch.cuda.manual_seed_all(0)
     print(f"\n================ [{label}] ================")
     engine = LLM(
         model_path,
@@ -213,11 +216,16 @@ def run_single_config(
     cache_stats = engine.get_cache_stats()
 
     # Separate Turn-0 (cold) vs Turn>=1 (warm reuse) TTFT
+    total_in_toks = sum(m.input_len for m in metrics.values())
+    total_out_toks = sum(m.output_len for m in metrics.values())
+    total_toks = total_in_toks + total_out_toks
     all_ttft = [m.ttft_ms for m in metrics.values()]
     warm_ttft = [m.ttft_ms for m in metrics.values() if m.turn_id > 0]
     summary = {
         "label": label,
         "total_time_s": round(total_time_s, 2),
+        "total_tok_s": round(total_toks / total_time_s, 1),
+        "qps": round(len(metrics) / total_time_s, 2),
         "ttft_p50_ms": round(float(np.percentile(all_ttft, 50)), 2),
         "ttft_p99_ms": round(float(np.percentile(all_ttft, 99)), 2),
         "warm_ttft_p50_ms": round(float(np.percentile(warm_ttft, 50)), 2) if warm_ttft else 0.0,
@@ -286,7 +294,7 @@ def main():
         max_model_len=args.max_model_len,
         max_num_batched_tokens=args.max_num_batched_tokens,
         enforce_eager=args.enforce_eager,
-        temperature=0.0 if args.verify_correctness else 0.0,
+        temperature=1e-4,
     )
 
     if args.verify_correctness:
@@ -311,7 +319,7 @@ def main():
         for r in results:
             cs = r["cache_stats"]
             print(
-                f"{r['label']:<25} | Warm TTFT P50={r['warm_ttft_p50_ms']:>7.1f}ms | "
+                f"{r['label']:<25} | Thr={r['total_tok_s']:>7.1f} tok/s ({r['qps']:>4.2f} req/s) | Warm TTFT P50={r['warm_ttft_p50_ms']:>7.1f}ms | "
                 f"P99={r['warm_ttft_p99_ms']:>7.1f}ms | L1={cs['l1_hit_rate']*100:>5.1f}% | "
                 f"L2={cs['l2_hit_rate']*100:>5.1f}% | H2D={cs['effective_h2d_gbps']:>5.2f} GB/s"
             )

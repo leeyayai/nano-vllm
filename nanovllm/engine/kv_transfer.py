@@ -145,6 +145,8 @@ class KVTransferEngine:
         self.total_d2h_blocks = 0
         self.total_h2d_time_ms = 0.0
         self.total_d2h_time_ms = 0.0
+        self._h2d_timing_pairs: list[tuple] = []
+        self._d2h_timing_pairs: list[tuple] = []
 
     def _wait_d2h_for_cpu_blocks(self, cpu_ids: list[int]):
         if not self.is_cuda:
@@ -180,7 +182,10 @@ class KVTransferEngine:
         t0 = perf_counter()
         if self.is_cuda:
             compute_stream = torch.cuda.current_stream(self.device)
+            start_ev = torch.cuda.Event(enable_timing=True)
+            done_event = torch.cuda.Event(enable_timing=True)
             with torch.cuda.stream(self.transfer_stream):
+                start_ev.record(self.transfer_stream)
                 for start in range(0, len(h2d_pairs), self.staging_blocks):
                     chunk = h2d_pairs[start: start + self.staging_blocks]
                     cpu_ids = [c for c, _ in chunk]
@@ -192,8 +197,8 @@ class KVTransferEngine:
                     for idx, (_, gid) in enumerate(chunk):
                         self.kv_cache[:, :, gid].copy_(self.staging_buf[idx], non_blocking=True)
 
-                done_event = torch.cuda.Event()
                 done_event.record(self.transfer_stream)
+                self._h2d_timing_pairs.append((start_ev, done_event))
                 if tag is not None:
                     self._inflight_h2d_events[tag] = done_event
                 if wait_on_compute_stream:
@@ -201,9 +206,9 @@ class KVTransferEngine:
         else:
             for cid, gid in h2d_pairs:
                 self.kv_cache[:, :, gid].copy_(self.cpu_pool[cid])
+            self.total_h2d_time_ms += (perf_counter() - t0) * 1000.0
 
         self.total_h2d_blocks += len(h2d_pairs)
-        self.total_h2d_time_ms += (perf_counter() - t0) * 1000.0
 
     def execute_d2h(self, d2h_pairs: list[tuple[int, int]]):
         """Copy (gpu_block_id, cpu_block_id) pairs asynchronously from L1 GPU kv_cache to L2 CPU pool."""
@@ -275,9 +280,21 @@ class KVTransferEngine:
                 del self._inflight_h2d_events[tag]
         return completed_d2h, completed_h2d
 
+    def flush_timing_stats(self):
+        if not self.is_cuda:
+            return
+        if self.transfer_stream is not None:
+            self.transfer_stream.synchronize()
+        for s_ev, e_ev in self._h2d_timing_pairs:
+            self.total_h2d_time_ms += s_ev.elapsed_time(e_ev)
+        self._h2d_timing_pairs.clear()
+        for s_ev, e_ev in self._d2h_timing_pairs:
+            self.total_d2h_time_ms += s_ev.elapsed_time(e_ev)
+        self._d2h_timing_pairs.clear()
+
     def synchronize(self):
         if self.is_cuda and self.transfer_stream is not None:
-            self.transfer_stream.synchronize()
+            self.flush_timing_stats()
             self._inflight_d2h_cpu_events.clear()
             self._inflight_d2h_gpu_events.clear()
             self._inflight_h2d_events.clear()
